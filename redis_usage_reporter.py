@@ -44,7 +44,8 @@ class ClusterConfig:
     port: int
     username: str
     password_obfuscated: str
-    
+    production: bool = True
+
     @property
     def password(self) -> str:
         """Decode the obfuscated password."""
@@ -93,6 +94,7 @@ class Config:
 @dataclass
 class DatabaseInfo:
     """Information about a Redis database."""
+    production: bool
     cluster_name: str
     expiration_date: str
     shards_limit: int
@@ -139,7 +141,8 @@ def load_config(config_path: str) -> Config:
             host=c['host'],
             port=c['port'],
             username=c['username'],
-            password_obfuscated=c['password_obfuscated']
+            password_obfuscated=c['password_obfuscated'],
+            production=c.get('production', True)
         )
         for c in data['clusters']
     ]
@@ -202,6 +205,11 @@ class RedisEnterpriseClient:
 def bytes_to_gb(value: float) -> float:
     """Convert bytes to gigabytes with 3 decimal places."""
     return round(value / (1024 ** 3), 3)
+
+
+def bool_to_str(value: bool) -> str:
+    """Convert boolean to lowercase string for CSV output."""
+    return 'true' if value else 'false'
 
 
 def fetch_cluster_data(cluster: ClusterConfig) -> tuple[list[DatabaseInfo], Optional[str]]:
@@ -304,6 +312,7 @@ def fetch_cluster_data(cluster: ClusterConfig) -> tuple[list[DatabaseInfo], Opti
             memory_usage_percent = round((memory_used / memory_size * 100), 2) if memory_size > 0 else 0.0
 
             db_info = DatabaseInfo(
+                production=cluster.production,
                 cluster_name=cluster.name,
                 expiration_date=expiration_date,
                 shards_limit=shards_limit_cluster,
@@ -346,10 +355,10 @@ def fetch_cluster_data(cluster: ClusterConfig) -> tuple[list[DatabaseInfo], Opti
 def write_csv_report(report_data: ReportData, filepath: Path) -> None:
     """Write report data to a CSV file."""
     fieldnames = [
-        'cluster_name', 'expiration_date', 'shards_limit', 'ram_shards_in_use',
+        'production', 'cluster_name', 'expiration_date', 'shards_limit', 'ram_shards_in_use',
         'flash_shards_in_use', 'db_name', 'version', 'usage_category', 'memory_size',
         'memory_usage', 'memory_usage_percent', 'data_persistence', 'replication',
-        'sharding', 'shard_count', 'flash', 'crdt', 'crdt_guid'
+        'sharding', 'configured_shards', 'flash', 'crdt', 'crdt_guid'
     ]
 
     with open(filepath, 'w', newline='') as csvfile:
@@ -358,6 +367,7 @@ def write_csv_report(report_data: ReportData, filepath: Path) -> None:
 
         for db in report_data.databases:
             writer.writerow({
+                'production': bool_to_str(db.production),
                 'cluster_name': db.cluster_name,
                 'expiration_date': db.expiration_date,
                 'shards_limit': db.shards_limit,
@@ -370,11 +380,11 @@ def write_csv_report(report_data: ReportData, filepath: Path) -> None:
                 'memory_usage': db.memory_usage_gb,
                 'memory_usage_percent': db.memory_usage_percent,
                 'data_persistence': db.data_persistence,
-                'replication': db.replication,
-                'sharding': db.sharding,
-                'shard_count': db.shard_count,
-                'flash': db.flash,
-                'crdt': db.crdt,
+                'replication': bool_to_str(db.replication),
+                'sharding': bool_to_str(db.sharding),
+                'configured_shards': db.shard_count,
+                'flash': bool_to_str(db.flash),
+                'crdt': bool_to_str(db.crdt),
                 'crdt_guid': db.crdt_guid
             })
 

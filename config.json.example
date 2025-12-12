@@ -5,14 +5,16 @@
       "host": "cluster1.redis.example.com",
       "port": 9443,
       "username": "admin@example.com",
-      "password_obfuscated": "BASE64_ENCODED_PASSWORD_HERE"
+      "password_obfuscated": "BASE64_ENCODED_PASSWORD_HERE",
+      "production": true
     },
     {
-      "name": "cluster-prod-02",
+      "name": "cluster-dev-01",
       "host": "cluster2.redis.example.com",
       "port": 9443,
       "username": "admin@example.com",
-      "password_obfuscated": "BASE64_ENCODED_PASSWORD_HERE"
+      "password_obfuscated": "BASE64_ENCODED_PASSWORD_HERE",
+      "production": false
     }
   ],
   "smtp": {

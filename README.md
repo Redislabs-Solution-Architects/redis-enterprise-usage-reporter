@@ -66,7 +66,8 @@ python obfuscate_password.py
       "host": "cluster1.redis.example.com",
       "port": 9443,
       "username": "admin@example.com",
-      "password_obfuscated": "BASE64_ENCODED_PASSWORD"
+      "password_obfuscated": "BASE64_ENCODED_PASSWORD",
+      "production": true
     }
   ],
   "smtp": {
@@ -149,6 +150,7 @@ The CSV contains the following columns:
 
 | Column | Description | API Source |
 |--------|-------------|------------|
+| `production` | Whether cluster is production (true/false) | Config |
 | `cluster_name` | Name of the Redis Enterprise cluster | Config |
 | `expiration_date` | License expiration date | `/v1/license` |
 | `shards_limit` | Cluster shards limit (from license) | `/v1/license` |
@@ -163,7 +165,7 @@ The CSV contains the following columns:
 | `data_persistence` | Data persistence configuration | `/v1/bdbs` |
 | `replication` | Whether replication is enabled | `/v1/bdbs` |
 | `sharding` | Whether sharding is enabled | `/v1/bdbs` |
-| `shard_count` | Number of shards configured | `/v1/bdbs` |
+| `configured_shards` | Number of shards configured | `/v1/bdbs` |
 | `flash` | Whether Redis on Flash is enabled | `/v1/bdbs` |
 | `crdt` | Whether CRDT (Active-Active) is enabled | `/v1/bdbs` |
 | `crdt_guid` | CRDT GUID for Active-Active databases | `/v1/bdbs` |
