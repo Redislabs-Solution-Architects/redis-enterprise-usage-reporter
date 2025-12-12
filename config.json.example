@@ -1,0 +1,34 @@
+{
+  "clusters": [
+    {
+      "name": "cluster-prod-01",
+      "host": "cluster1.redis.example.com",
+      "port": 9443,
+      "username": "admin@example.com",
+      "password_obfuscated": "BASE64_ENCODED_PASSWORD_HERE"
+    },
+    {
+      "name": "cluster-prod-02",
+      "host": "cluster2.redis.example.com",
+      "port": 9443,
+      "username": "admin@example.com",
+      "password_obfuscated": "BASE64_ENCODED_PASSWORD_HERE"
+    }
+  ],
+  "smtp": {
+    "host": "smtp.example.com",
+    "port": 587,
+    "username": "smtp-user@example.com",
+    "password_obfuscated": "BASE64_ENCODED_SMTP_PASSWORD_HERE",
+    "use_tls": true
+  },
+  "email": {
+    "from": "redis-reports@example.com",
+    "to": ["ops-team@example.com", "dba@example.com"],
+    "company_name": "ACME Corporation",
+    "company_contact": "dba-team@example.com",
+    "description": "Weekly Redis Enterprise Usage Report"
+  },
+  "reports_directory": "reports"
+}
+

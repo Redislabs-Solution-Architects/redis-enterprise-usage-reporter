@@ -1,0 +1,6 @@
+cluster_name,expiration_date,shards_limit,ram_shards_in_use,flash_shards_in_use,db_name,version,usage_category,memory_size,data_persistence,replication,sharding,shard_count,flash,crdt,crdt_guid
+thomas.re.demo,2026-01-11T16:32:43Z,4,3,0,db,8.0.2,"ReJSON,search,timeseries,bf",1.186,disabled,False,True,3,False,False,
+outscale.paquerette.com,2026-01-11T16:13:17Z,4,0,2,flexDb,8.2.1,"ReJSON,bf",3.0,disabled,True,False,1,True,False,
+outscale.paquerette.com,2026-01-11T16:13:17Z,4,1,0,RamDB,8.2.1,"search,ReJSON,timeseries,bf",0.2,disabled,False,False,1,False,False,
+rec-redis-francecentral.rec.svc.cluster.local,2026-01-11T16:14:44Z,4,2,0,active-active-db,8.2.1,"search,ReJSON",0.195,disabled,True,True,1,False,True,7dcb0ccd-98bb-4220-b234-cad418701180
+rec-redis-francecentral.rec.svc.cluster.local,2026-01-11T16:15:04Z,4,2,0,active-active-db,8.2.1,"search,ReJSON",0.195,disabled,True,True,1,False,True,7dcb0ccd-98bb-4220-b234-cad418701180
