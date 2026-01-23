@@ -146,29 +146,64 @@ The generated CSV filename follows the format: `YYYY-MM-DD-HHMMSS-COMPANY_NAME-R
 
 Example: `2025-12-12-164038-ACME_Corporation-RedisEnterpriseReport.csv`
 
-The CSV contains the following columns:
+The CSV contains the following columns (31 columns total):
 
-| Column | Description | API Source |
-|--------|-------------|------------|
-| `production` | Whether cluster is production (true/false) | Config |
-| `cluster_name` | Name of the Redis Enterprise cluster | Config |
-| `expiration_date` | License expiration date | `/v1/license` |
-| `shards_limit` | Cluster shards limit (from license) | `/v1/license` |
-| `ram_shards_in_use` | RAM shards in use (shard_count × 2 if replication) | Calculated |
-| `flash_shards_in_use` | Flash shards in use (for Redis on Flash DBs) | Calculated |
-| `db_name` | Database name | `/v1/bdbs` |
-| `version` | Redis version | `/v1/bdbs` |
-| `usage_category` | Modules used (search, json, etc.) or `redis` | `/v1/bdbs` |
-| `memory_size` | Memory limit in GB | `/v1/bdbs` |
-| `memory_usage` | Current memory usage in GB | `/v1/bdbs/stats/last/{uid}` |
-| `memory_usage_percent` | Memory usage percentage | Calculated |
-| `data_persistence` | Data persistence configuration | `/v1/bdbs` |
-| `replication` | Whether replication is enabled | `/v1/bdbs` |
-| `sharding` | Whether sharding is enabled | `/v1/bdbs` |
-| `configured_shards` | Number of shards configured | `/v1/bdbs` |
-| `flash` | Whether Redis on Flash is enabled | `/v1/bdbs` |
-| `crdt` | Whether CRDT (Active-Active) is enabled | `/v1/bdbs` |
-| `crdt_guid` | CRDT GUID for Active-Active databases | `/v1/bdbs` |
+### Configuration Fields
+
+| Column | Description | Source |
+|--------|-------------|--------|
+| `config_cluster_name` | Cluster name from configuration file | `config.json` |
+| `config_production` | Whether cluster is production (true/false) | `config.json` |
+
+### From `/v1/usage_report` (Primary Data Source)
+
+> **API Documentation:** [Usage Report Requests](https://redis.io/docs/latest/operate/rs/references/rest-api/requests/usage_report/)
+
+| Column | Description | Field in API |
+|--------|-------------|--------------|
+| `cluster_name` | Cluster FQDN | `cluster_name` |
+| `cluster_uuid` | Cluster unique identifier (UUID) | `cluster_uuid` |
+| `software_version` | Redis Enterprise Software version | `software_version` |
+| `bdb_uid` | Database unique identifier | `bdb_uid` |
+| `type` | Database type: `core`, `premium`, `auto_tiering` | `type` |
+| `shard_type` | Shard type: `micro`, `normal`, `large`, `auto_tiering` | `shard_type` |
+| `memory_size` | Provisioned memory in GB | `provisioned_memory` (converted) |
+| `memory_usage` | Used memory in GB | `used_memory` (converted) |
+| `master_shards_count` | Number of master shards | `master_shards_count` |
+| `ops_sec` | Operations per second | `ops_sec` |
+| `no_eviction` | No eviction policy applied | `no_eviction` |
+| `data_persistence` | Persistence enabled | `persistence` |
+| `replication` | Replication enabled | `replication` |
+| `crdt` | Active-Active (CRDT) enabled | `active_active` |
+| `using_redis_search` | RediSearch in use | `using_redis_search` |
+| `backup` | Periodic backup enabled | `backup` |
+
+### From `/v1/license`
+
+| Column | Description | Field in API |
+|--------|-------------|--------------|
+| `expiration_date` | License expiration date | `expiration_date` |
+| `shards_limit` | Maximum shards allowed by license | `shards_limit` |
+
+### From `/v1/bdbs` (Enrichment)
+
+| Column | Description | Field in API |
+|--------|-------------|--------------|
+| `db_name` | Database name | `name` |
+| `version` | Redis database version | `version` |
+| `usage_category` | Modules used (search, json, etc.) or `redis` | `module_list` |
+| `sharding` | Sharding enabled | `sharding` |
+| `crdt_guid` | CRDT GUID for Active-Active databases | `crdt_guid` |
+| `qpf_active` | Query Performance Factor enabled | `query_performance_factor.active` |
+| `qpf_scaling_factor` | Query Performance Factor scaling (0-16) | `query_performance_factor.scaling_factor` |
+
+### Calculated Fields
+
+| Column | Description | Calculation |
+|--------|-------------|-------------|
+| `ram_shards_in_use` | RAM shards consumed | `master_shards_count × 2` if replication, else `master_shards_count` (non-flash DBs) |
+| `flash_shards_in_use` | Flash shards consumed | `master_shards_count × 2` if replication, else `master_shards_count` (auto_tiering DBs) |
+| `memory_usage_percent` | Memory usage percentage | `(used_memory / provisioned_memory) × 100` |
 
 If errors occur during data collection, they are appended at the end of the CSV file as comments.
 
@@ -176,13 +211,15 @@ If errors occur during data collection, they are appended at the end of the CSV 
 
 This tool uses the following Redis Enterprise REST API endpoints:
 
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/v1/license` | GET | Get cluster license information (expiration, shards limit) |
-| `/v1/bdbs` | GET | List all databases in the cluster |
-| `/v1/bdbs/stats/last/{uid}` | GET | Get latest statistics for a database (memory usage) |
+| Endpoint | Method | Description | Documentation |
+|----------|--------|-------------|---------------|
+| `/v1/usage_report` | GET | **Primary data source** - Database usage report (NDJSON) | [Usage Report](https://redis.io/docs/latest/operate/rs/references/rest-api/requests/usage_report/) |
+| `/v1/license` | GET | Cluster license information | [License](https://redis.io/docs/latest/operate/rs/references/rest-api/requests/license/) |
+| `/v1/bdbs` | GET | Database details for enrichment | [BDBs](https://redis.io/docs/latest/operate/rs/references/rest-api/requests/bdbs/) |
 
-API documentation: [Redis Enterprise REST API](https://docs.redis.com/latest/rs/references/rest-api/)
+> **Note:** The `/v1/usage_report` endpoint returns NDJSON (Newline Delimited JSON) with one entry per database per time interval. This tool extracts only the most recent entry for each database.
+
+Full API documentation: [Redis Enterprise REST API](https://redis.io/docs/latest/operate/rs/references/rest-api/)
 
 ## Security Notes
 

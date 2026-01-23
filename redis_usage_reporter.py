@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python
 """
 Redis Enterprise Usage Reporter
 
@@ -93,27 +93,65 @@ class Config:
 
 @dataclass
 class DatabaseInfo:
-    """Information about a Redis database."""
-    production: bool
+    """Information about a Redis database.
+
+    Data sources:
+    - config_* fields: from config.json
+    - Fields from /v1/usage_report: cluster_name, cluster_uuid, software_version, bdb_uid,
+      type, shard_type, dominant_shard_criteria, provisioned_memory, used_memory,
+      master_shards_count, no_eviction, persistence, backup, using_redis_search,
+      ops_sec, replication, active_active
+    - Fields from /v1/license: expiration_date, shards_limit
+    - Fields from /v1/bdbs: db_name, version, module_list, sharding, crdt_guid, query_performance_factor
+    """
+    # From config
+    config_cluster_name: str
+    config_production: bool
+    # From usage_report
     cluster_name: str
+    cluster_uuid: str
+    software_version: str
+    # From license
     expiration_date: str
     shards_limit: int
+    # Calculated
     ram_shards_in_use: int
     flash_shards_in_use: int
+    # From bdbs (joined on bdb_uid)
     db_name: str
+    # From usage_report
+    bdb_uid: str
+    # From bdbs
     version: str
+    # From usage_report
+    db_type: str  # 'type' field: core, premium, auto_tiering
+    shard_type: str  # micro, normal, large, auto_tiering
+    # From bdbs (module_list)
     usage_category: str
+    # From usage_report (converted to GB)
     memory_size_gb: float
     memory_usage_gb: float
+    # Calculated
     memory_usage_percent: float
-    data_persistence: str
+    # From usage_report
+    ops_sec: int
+    no_eviction: bool
+    data_persistence: bool  # 'persistence' field from usage_report
     replication: bool
+    # From bdbs
     sharding: bool
-    shard_count: int
-    flash: bool
-    crdt: bool
+    # From usage_report
+    master_shards_count: int
+    crdt: bool  # 'active_active' field from usage_report
+    # From bdbs
     crdt_guid: str
-    db_id: int
+    # From usage_report
+    using_redis_search: bool
+    # From bdbs
+    qpf_active: bool
+    qpf_scaling_factor: int
+    # From usage_report
+    backup: bool
 
 
 @dataclass
@@ -189,6 +227,13 @@ class RedisEnterpriseClient:
         response.raise_for_status()
         return response.json()
 
+    def _get_raw(self, endpoint: str) -> bytes:
+        """Make a GET request and return raw bytes (for gzip/binary responses)."""
+        url = f"{self.cluster.api_base_url}/{endpoint}"
+        response = self.session.get(url, timeout=self.timeout)
+        response.raise_for_status()
+        return response.content
+
     def get_databases(self) -> list[dict]:
         """Get all databases (bdbs) from the cluster."""
         return self._get("bdbs")
@@ -200,6 +245,59 @@ class RedisEnterpriseClient:
     def get_license(self) -> dict:
         """Get cluster license information."""
         return self._get("license")
+
+    def get_cluster(self) -> dict:
+        """Get cluster information."""
+        return self._get("cluster")
+
+    def get_usage_report(self) -> list[dict]:
+        """
+        Get the usage report from the cluster.
+
+        Returns NDJSON data parsed into a list of dicts.
+        The last line (MD5 hash) is excluded.
+        Only the most recent entry per bdb_uid is returned.
+
+        See: https://redis.io/docs/latest/operate/rs/references/rest-api/requests/usage_report/
+        """
+        import gzip
+        import io
+
+        raw_data = self._get_raw("usage_report")
+
+        # Try to decompress if gzip, otherwise use as-is
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw_data)) as f:
+                content = f.read().decode('utf-8')
+        except gzip.BadGzipFile:
+            # Not gzipped, use raw content
+            content = raw_data.decode('utf-8')
+
+        # Parse NDJSON (newline-delimited JSON)
+        lines = content.strip().split('\n')
+
+        # Remove the last line which is the MD5 hash
+        if lines and not lines[-1].startswith('{'):
+            lines = lines[:-1]
+
+        # Parse each JSON line
+        records = []
+        for line in lines:
+            line = line.strip()
+            if line and line.startswith('{'):
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    logger.warning(f"Failed to parse usage_report line: {line[:100]}...")
+
+        # Keep only the most recent entry per bdb_uid (last occurrence)
+        latest_by_bdb = {}
+        for record in records:
+            bdb_uid = record.get('bdb_uid')
+            if bdb_uid:
+                latest_by_bdb[bdb_uid] = record
+
+        return list(latest_by_bdb.values())
 
 
 def bytes_to_gb(value: float) -> float:
@@ -216,6 +314,9 @@ def fetch_cluster_data(cluster: ClusterConfig) -> tuple[list[DatabaseInfo], Opti
     """
     Fetch database information from a cluster.
 
+    Uses /v1/usage_report as primary data source, enriched with /v1/bdbs and /v1/license.
+    See: https://redis.io/docs/latest/operate/rs/references/rest-api/requests/usage_report/
+
     Returns:
         Tuple of (list of DatabaseInfo, error message or None)
     """
@@ -225,79 +326,91 @@ def fetch_cluster_data(cluster: ClusterConfig) -> tuple[list[DatabaseInfo], Opti
     try:
         client = RedisEnterpriseClient(cluster)
 
-        # Get license info for expiration date
+        # Get usage report (primary data source)
+        try:
+            usage_reports = client.get_usage_report()
+            if DEBUG_MODE:
+                logger.debug(f"API response for {cluster.name} /v1/usage_report:")
+                logger.debug(json.dumps(usage_reports, indent=2, default=str))
+        except Exception as e:
+            logger.error(f"Could not fetch usage_report for {cluster.name}: {e}")
+            if DEBUG_MODE:
+                logger.debug(f"Full traceback:\n{traceback.format_exc()}")
+            return [], f"Failed to fetch usage_report: {str(e)}"
+
+        if not usage_reports:
+            logger.warning(f"No usage report data for {cluster.name}")
+            return [], None
+
+        # Get license info for expiration date and shards limit
         try:
             license_info = client.get_license()
             if DEBUG_MODE:
                 logger.debug(f"API response for {cluster.name} /v1/license:")
                 logger.debug(json.dumps(license_info, indent=2, default=str))
             expiration_date = license_info.get('expiration_date', 'N/A')
-            shards_limit_cluster = license_info.get('shards_limit', 0)
+            shards_limit = license_info.get('shards_limit', 0)
         except Exception as e:
             logger.warning(f"Could not fetch license info for {cluster.name}: {e}")
             if DEBUG_MODE:
                 logger.debug(f"Full traceback:\n{traceback.format_exc()}")
             expiration_date = 'N/A'
-            shards_limit_cluster = 0
+            shards_limit = 0
 
-        bdbs = client.get_databases()
+        # Get bdbs for additional info (db_name, version, module_list, sharding, crdt_guid, qpf)
+        try:
+            bdbs = client.get_databases()
+            if DEBUG_MODE:
+                logger.debug(f"API response for {cluster.name} /v1/bdbs:")
+                logger.debug(json.dumps(bdbs, indent=2, default=str))
+            # Create lookup by uid (as string for matching with usage_report)
+            bdbs_by_uid = {str(bdb['uid']): bdb for bdb in bdbs}
+        except Exception as e:
+            logger.warning(f"Could not fetch bdbs for {cluster.name}: {e}")
+            if DEBUG_MODE:
+                logger.debug(f"Full traceback:\n{traceback.format_exc()}")
+            bdbs_by_uid = {}
 
-        if DEBUG_MODE:
-            logger.debug(f"API response for {cluster.name} /v1/bdbs:")
-            logger.debug(json.dumps(bdbs, indent=2, default=str))
-
-        for bdb in bdbs:
-            uid = bdb['uid']
+        # Process each usage report entry
+        for report in usage_reports:
+            bdb_uid = report.get('bdb_uid', '')
 
             if DEBUG_MODE:
-                logger.debug(f"Processing database uid={uid}:")
-                logger.debug(json.dumps(bdb, indent=2, default=str))
+                logger.debug(f"Processing usage_report for bdb_uid={bdb_uid}:")
+                logger.debug(json.dumps(report, indent=2, default=str))
 
-            # Get current memory usage from stats
-            try:
-                stats = client.get_database_stats(uid)
+            # Get corresponding bdb info
+            bdb = bdbs_by_uid.get(bdb_uid, {})
 
-                if DEBUG_MODE:
-                    logger.debug(f"API response for {cluster.name} /v1/bdbs/stats/last/{uid}:")
-                    logger.debug(json.dumps(stats, indent=2, default=str))
+            # Extract from usage_report
+            cluster_name = report.get('cluster_name', cluster.name)
+            cluster_uuid = report.get('cluster_uuid', '')
+            software_version = report.get('software_version', 'N/A')
+            db_type = report.get('type', 'core')  # core, premium, auto_tiering
+            shard_type = report.get('shard_type', 'normal')  # micro, normal, large, auto_tiering
+            provisioned_memory = report.get('provisioned_memory', 0)
+            used_memory = report.get('used_memory', 0)
+            master_shards_count = report.get('master_shards_count', 0)
+            no_eviction = report.get('no_eviction', False)
+            persistence = report.get('persistence', False)
+            backup = report.get('backup', False)
+            using_redis_search = report.get('using_redis_search', False)
+            ops_sec = report.get('ops_sec', 0)
+            replication = report.get('replication', False)
+            active_active = report.get('active_active', False)
 
-                # Stats can be a list or dict depending on the response
-                if isinstance(stats, list) and stats:
-                    memory_used = stats[0].get('used_memory', 0)
-                elif isinstance(stats, dict):
-                    memory_used = stats.get('used_memory', 0)
-                else:
-                    memory_used = 0
-            except Exception as e:
-                logger.warning(f"Could not fetch stats for db {uid} on {cluster.name}: {e}")
-                if DEBUG_MODE:
-                    logger.debug(f"Full traceback:\n{traceback.format_exc()}")
-                memory_used = 0
-
-            # Extract database properties
-            shard_count = bdb.get('shards_count', 0)
-            replication = bdb.get('replication', False)
+            # Extract from bdbs (enrichment)
+            db_name = bdb.get('name', f'bdb_{bdb_uid}')
+            version = bdb.get('version', 'N/A')
             sharding = bdb.get('sharding', False)
-
-            # Flash (Redis on Flash) - bigstore indicates RoF is enabled
-            flash = bdb.get('bigstore', False)
-
-            # CRDT (Active-Active) properties
-            crdt = bdb.get('crdt', False)
             crdt_guid = bdb.get('crdt_guid', '')
 
-            # Calculate RAM shards in use (shards * 2 if replication enabled, only for non-flash DBs)
-            if flash:
-                ram_shards_in_use = 0
-                flash_shards_in_use = shard_count * 2 if replication else shard_count
-            else:
-                ram_shards_in_use = shard_count * 2 if replication else shard_count
-                flash_shards_in_use = 0
+            # Query Performance Factor from bdbs
+            qpf = bdb.get('query_performance_factor', {})
+            qpf_active = qpf.get('active', False) if isinstance(qpf, dict) else False
+            qpf_scaling_factor = qpf.get('scaling_factor', 0) if isinstance(qpf, dict) else 0
 
-            # Get version and module info
-            version = bdb.get('version', 'N/A')
-
-            # Determine usage category based on module_list
+            # Determine usage category based on module_list from bdbs
             module_list = bdb.get('module_list', [])
             if module_list:
                 module_names = [m.get('module_name', '') for m in module_list if isinstance(m, dict)]
@@ -305,33 +418,52 @@ def fetch_cluster_data(cluster: ClusterConfig) -> tuple[list[DatabaseInfo], Opti
             else:
                 usage_category = 'redis'
 
-            # Calculate memory usage
-            memory_size = bdb.get('memory_size', 0)
-            memory_size_gb = bytes_to_gb(memory_size)
-            memory_usage_gb = bytes_to_gb(memory_used)
-            memory_usage_percent = round((memory_used / memory_size * 100), 2) if memory_size > 0 else 0.0
+            # Calculate memory values
+            memory_size_gb = bytes_to_gb(provisioned_memory)
+            memory_usage_gb = bytes_to_gb(used_memory)
+            memory_usage_percent = round((used_memory / provisioned_memory * 100), 2) if provisioned_memory > 0 else 0.0
+
+            # Calculate RAM/Flash shards in use based on type
+            # auto_tiering = Flash/Auto Tiering
+            is_flash = db_type == 'auto_tiering' or shard_type == 'auto_tiering'
+            if is_flash:
+                ram_shards_in_use = 0
+                flash_shards_in_use = master_shards_count * 2 if replication else master_shards_count
+            else:
+                ram_shards_in_use = master_shards_count * 2 if replication else master_shards_count
+                flash_shards_in_use = 0
 
             db_info = DatabaseInfo(
-                production=cluster.production,
-                cluster_name=cluster.name,
+                config_cluster_name=cluster.name,
+                config_production=cluster.production,
+                cluster_name=cluster_name,
+                cluster_uuid=cluster_uuid,
+                software_version=software_version,
                 expiration_date=expiration_date,
-                shards_limit=shards_limit_cluster,
+                shards_limit=shards_limit,
                 ram_shards_in_use=ram_shards_in_use,
                 flash_shards_in_use=flash_shards_in_use,
-                db_name=bdb.get('name', 'unknown'),
+                db_name=db_name,
+                bdb_uid=bdb_uid,
                 version=version,
+                db_type=db_type,
+                shard_type=shard_type,
                 usage_category=usage_category,
                 memory_size_gb=memory_size_gb,
                 memory_usage_gb=memory_usage_gb,
                 memory_usage_percent=memory_usage_percent,
-                data_persistence=bdb.get('data_persistence', 'disabled'),
+                ops_sec=ops_sec,
+                no_eviction=no_eviction,
+                data_persistence=persistence,
                 replication=replication,
                 sharding=sharding,
-                shard_count=shard_count,
-                flash=flash,
-                crdt=crdt,
+                master_shards_count=master_shards_count,
+                crdt=active_active,
                 crdt_guid=crdt_guid,
-                db_id=uid
+                using_redis_search=using_redis_search,
+                qpf_active=qpf_active,
+                qpf_scaling_factor=qpf_scaling_factor,
+                backup=backup
             )
             databases.append(db_info)
 
@@ -353,12 +485,54 @@ def fetch_cluster_data(cluster: ClusterConfig) -> tuple[list[DatabaseInfo], Opti
 
 
 def write_csv_report(report_data: ReportData, filepath: Path) -> None:
-    """Write report data to a CSV file."""
+    """Write report data to a CSV file.
+
+    Column order and sources:
+    - config_cluster_name, config_production: from config.json
+    - cluster_name, cluster_uuid, software_version, bdb_uid, type, shard_type,
+      memory_size, memory_usage, master_shards_count, no_eviction, persistence,
+      backup, using_redis_search, ops_sec, replication, active_active: from /v1/usage_report
+    - expiration_date, shards_limit: from /v1/license
+    - db_name, version, usage_category, sharding, crdt_guid, qpf_*: from /v1/bdbs
+    - ram_shards_in_use, flash_shards_in_use, memory_usage_percent: calculated
+    """
     fieldnames = [
-        'production', 'cluster_name', 'expiration_date', 'shards_limit', 'ram_shards_in_use',
-        'flash_shards_in_use', 'db_name', 'version', 'usage_category', 'memory_size',
-        'memory_usage', 'memory_usage_percent', 'data_persistence', 'replication',
-        'sharding', 'configured_shards', 'flash', 'crdt', 'crdt_guid'
+        # Config fields
+        'config_cluster_name', 'config_production',
+        # From usage_report
+        'cluster_name', 'cluster_uuid', 'software_version',
+        # From license
+        'expiration_date', 'shards_limit',
+        # Calculated
+        'ram_shards_in_use', 'flash_shards_in_use',
+        # From bdbs (joined)
+        'db_name',
+        # From usage_report
+        'bdb_uid',
+        # From bdbs
+        'version',
+        # From usage_report
+        'type', 'shard_type',
+        # From bdbs
+        'usage_category',
+        # From usage_report (converted to GB)
+        'memory_size', 'memory_usage',
+        # Calculated
+        'memory_usage_percent',
+        # From usage_report
+        'ops_sec', 'no_eviction', 'data_persistence', 'replication',
+        # From bdbs
+        'sharding',
+        # From usage_report
+        'master_shards_count', 'crdt',
+        # From bdbs
+        'crdt_guid',
+        # From usage_report
+        'using_redis_search',
+        # From bdbs
+        'qpf_active', 'qpf_scaling_factor',
+        # From usage_report
+        'backup'
     ]
 
     with open(filepath, 'w', newline='') as csvfile:
@@ -367,25 +541,36 @@ def write_csv_report(report_data: ReportData, filepath: Path) -> None:
 
         for db in report_data.databases:
             writer.writerow({
-                'production': bool_to_str(db.production),
+                'config_cluster_name': db.config_cluster_name,
+                'config_production': bool_to_str(db.config_production),
                 'cluster_name': db.cluster_name,
+                'cluster_uuid': db.cluster_uuid,
+                'software_version': db.software_version,
                 'expiration_date': db.expiration_date,
                 'shards_limit': db.shards_limit,
                 'ram_shards_in_use': db.ram_shards_in_use,
                 'flash_shards_in_use': db.flash_shards_in_use,
                 'db_name': db.db_name,
+                'bdb_uid': db.bdb_uid,
                 'version': db.version,
+                'type': db.db_type,
+                'shard_type': db.shard_type,
                 'usage_category': db.usage_category,
                 'memory_size': db.memory_size_gb,
                 'memory_usage': db.memory_usage_gb,
                 'memory_usage_percent': db.memory_usage_percent,
-                'data_persistence': db.data_persistence,
+                'ops_sec': db.ops_sec,
+                'no_eviction': bool_to_str(db.no_eviction),
+                'data_persistence': bool_to_str(db.data_persistence),
                 'replication': bool_to_str(db.replication),
                 'sharding': bool_to_str(db.sharding),
-                'configured_shards': db.shard_count,
-                'flash': bool_to_str(db.flash),
+                'master_shards_count': db.master_shards_count,
                 'crdt': bool_to_str(db.crdt),
-                'crdt_guid': db.crdt_guid
+                'crdt_guid': db.crdt_guid,
+                'using_redis_search': bool_to_str(db.using_redis_search),
+                'qpf_active': bool_to_str(db.qpf_active),
+                'qpf_scaling_factor': db.qpf_scaling_factor,
+                'backup': bool_to_str(db.backup)
             })
 
         # Append errors at the end of the file
